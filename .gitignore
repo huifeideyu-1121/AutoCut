@@ -1,0 +1,17 @@
+# 本地环境与密钥（勿提交）
+.env
+.venv/
+.cache/
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+# 运行时进度文件（tail -f 用）
+autocut_progress.txt
+# 导出/预览生成文件
+autocut_output.mp4
+autocut_preview.mp4
+*_rendering.mp4
+*TEMP*.mp4
+*_TEMP_*.mp4

@@ -1,0 +1,142 @@
+{
+  "segments": [
+    {
+      "segment_id": 1,
+      "start_time": 0.0,
+      "end_time": 2.5,
+      "text": "Today we will talk about the future of artificial intelligence.",
+      "clips": [
+        {
+          "clip_id": 1,
+          "start_time": 0.0,
+          "end_time": 2.5,
+          "image": "1.png",
+          "image_path": "/Users/lixiaoyu/cursor/AutoCut/tests/fixtures/images/1.png",
+          "text": "Today we will talk about the future of artificial intelligence.",
+          "ken_burns": {
+            "type": "static"
+          },
+          "transition_in": "wipe",
+          "transition_duration": 0.6,
+          "image_type": "unknown",
+          "image_index": 1,
+          "match_method": "index_fallback",
+          "match_score": 0.5,
+          "match_status": "yellow",
+          "layers": [
+            {
+              "id": "full",
+              "type": "background",
+              "file": "/Users/lixiaoyu/cursor/AutoCut/tests/fixtures/images/1.png"
+            }
+          ],
+          "animation": {
+            "template": "fade_only",
+            "overflow_action": "fade_only",
+            "sequence": [],
+            "total_animation_time": 0.3,
+            "static_hold_time": 2.2,
+            "overflow_message": "整图淡入"
+          }
+        }
+      ],
+      "match_method": "index_fallback",
+      "match_score": 0.5,
+      "match_status": "yellow"
+    },
+    {
+      "segment_id": 2,
+      "start_time": 2.5,
+      "end_time": 5.0,
+      "text": "First, large language models are redefining how humans and machines interact.",
+      "clips": [
+        {
+          "clip_id": 2,
+          "start_time": 2.5,
+          "end_time": 5.0,
+          "image": "2.png",
+          "image_path": "/Users/lixiaoyu/cursor/AutoCut/tests/fixtures/images/2.png",
+          "text": "First, large language models are redefining how humans and machines interact.",
+          "ken_burns": {
+            "type": "static"
+          },
+          "transition_in": "crossfade",
+          "transition_duration": 0.5,
+          "image_type": "unknown",
+          "image_index": 2,
+          "match_method": "index_fallback",
+          "match_score": 0.5,
+          "match_status": "yellow",
+          "layers": [
+            {
+              "id": "full",
+              "type": "background",
+              "file": "/Users/lixiaoyu/cursor/AutoCut/tests/fixtures/images/2.png"
+            }
+          ],
+          "animation": {
+            "template": "fade_only",
+            "overflow_action": "fade_only",
+            "sequence": [],
+            "total_animation_time": 0.3,
+            "static_hold_time": 2.2,
+            "overflow_message": "整图淡入"
+          }
+        }
+      ],
+      "match_method": "index_fallback",
+      "match_score": 0.5,
+      "match_status": "yellow"
+    },
+    {
+      "segment_id": 3,
+      "start_time": 5.0,
+      "end_time": 7.0,
+      "text": "Thanks for watching.",
+      "clips": [
+        {
+          "clip_id": 3,
+          "start_time": 5.0,
+          "end_time": 7.0,
+          "image": "3.png",
+          "image_path": "/Users/lixiaoyu/cursor/AutoCut/tests/fixtures/images/3.png",
+          "text": "Thanks for watching.",
+          "ken_burns": {
+            "type": "static"
+          },
+          "transition_in": "cut",
+          "transition_duration": 0.0,
+          "image_type": "unknown",
+          "image_index": 3,
+          "match_method": "index_fallback",
+          "match_score": 0.5,
+          "match_status": "yellow",
+          "layers": [
+            {
+              "id": "full",
+              "type": "background",
+              "file": "/Users/lixiaoyu/cursor/AutoCut/tests/fixtures/images/3.png"
+            }
+          ],
+          "animation": {
+            "template": "fade_only",
+            "overflow_action": "fade_only",
+            "sequence": [],
+            "total_animation_time": 0.3,
+            "static_hold_time": 1.7,
+            "overflow_message": "整图淡入"
+          }
+        }
+      ],
+      "match_method": "index_fallback",
+      "match_score": 0.5,
+      "match_status": "yellow"
+    }
+  ],
+  "unused_image_count": 0,
+  "match_report": {
+    "success_rate_pct": 0.0,
+    "need_confirm_count": 3,
+    "order_warning": null
+  }
+}

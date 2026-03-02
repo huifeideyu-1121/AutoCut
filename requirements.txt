@@ -1,0 +1,36 @@
+# AutoCut - Sprint 1
+# Python 3.10+
+
+# Audio
+pydub>=0.25.1
+
+# Whisper (pick one; faster-whisper is lighter)
+openai-whisper>=20231117
+# faster-whisper>=1.0.0
+
+# CLI / env
+python-dotenv>=1.0.0
+
+# Sprint 2: LLM + CLIP
+openai>=1.0.0
+transformers>=4.30.0
+pillow>=10.0.0
+torch>=2.0.0
+
+# Sprint 3: 视频渲染
+moviepy>=2.0.0
+numpy>=1.24.0
+
+# Sprint 5: 程序化动效 - 图片类型识别（图像启发）、元素分离
+opencv-python-headless>=4.8.0
+
+# Sprint 5: 简易网页（无 Gradio，推荐）与 Gradio 工作台二选一
+fastapi>=0.100.0
+uvicorn>=0.22.0
+python-multipart>=0.0.6
+# Gradio 工作台（可选；4.x 与 6.x 启动流程不同）
+gradio>=4.0.0,<5.0.0
+huggingface_hub>=0.19.0,<0.23
+
+# Test
+pytest>=7.0.0
