@@ -1,133 +1,74 @@
 """
-动效模板库与溢出处理。PRD 2.6.4 / 程序化动效引擎_需求确认.md：
-按 image_type 自动分配模板；溢出时等比压缩 → 削减层级 → 整图淡入；静态保底 0.3s。
+动效模板库与溢出处理（区域遮罩渐显版）。
+按 image_type 自动分配模板；效果统一为 reveal_fade（区域 alpha 渐显）。
+溢出时等比压缩 → 削减层级 → 整图淡入；静态保底 0.3s。
 """
 from __future__ import annotations
 
 from typing import Any
 
-# 按图片类型默认模板（相邻交替暂不做）
-DEFAULT_TEMPLATE_BY_IMAGE_TYPE: dict[str, str] = {
-    "character": "character_slide_in",
-    "character_info": "character_first",
-    "title_card": "title_word_by_word",
-    "unknown": "fade_only",
-}
-
-# 削减层级时的保留顺序（先砍 → 后砍）
 LAYER_PRIORITY_ORDER = ("background", "character", "bubble", "text_block", "icon")
 
-# 每个模板：[(layer_type, effect, start, duration, easing), ...]，background 不参与 sequence
-def _seq(*steps: tuple[str, str, float, float, str]) -> list[tuple[str, str, float, float, str]]:
-    return list(steps)
-
-TEMPLATE_SEQUENCES: dict[str, list[tuple[str, str, float, float, str]]] = {
-    # 角色类
-    "character_slide_in": _seq(
-        ("character", "slide_up", 0.0, 0.5, "ease_out"),
-        ("icon", "bounce_in", 0.2, 0.4, "ease_out_back"),
-        ("bubble", "scale_pop", 0.3, 0.4, "ease_out_back"),
-        ("text_block", "fade", 0.5, 0.3, "linear"),
-    ),
-    "bubble_pop": _seq(
-        ("character", "slide_up", 0.0, 0.4, "ease_out"),
-        ("bubble", "scale_pop", 0.25, 0.45, "ease_out_back"),
-        ("text_block", "fade", 0.6, 0.35, "linear"),
-        ("icon", "bounce_in", 0.2, 0.4, "ease_out_back"),
-    ),
-    "text_typewriter": _seq(
-        ("character", "slide_up", 0.0, 0.5, "ease_out"),
-        ("bubble", "scale_pop", 0.3, 0.3, "ease_out_back"),
-        ("text_block", "typewriter", 0.6, 1.2, "linear"),
-        ("icon", "bounce_in", 0.2, 0.4, "ease_out_back"),
-    ),
-    "icon_bounce": _seq(
-        ("character", "slide_up", 0.0, 0.5, "ease_out"),
-        ("icon", "bounce_in", 0.15, 0.45, "ease_out_back"),
-        ("bubble", "scale_pop", 0.35, 0.35, "ease_out_back"),
-        ("text_block", "fade", 0.55, 0.3, "linear"),
-    ),
-    "character_shake": _seq(
-        ("character", "slide_up", 0.0, 0.5, "ease_out"),
-        ("bubble", "scale_pop", 0.3, 0.4, "ease_out_back"),
-        ("text_block", "fade", 0.5, 0.3, "linear"),
-        ("icon", "bounce_in", 0.2, 0.4, "ease_out_back"),
-    ),
-    # 角色+信息类
-    "character_first": _seq(
-        ("character", "slide_up", 0.0, 0.5, "ease_out"),
-        ("icon", "bounce_in", 0.5, 0.4, "ease_out_back"),
-        ("bubble", "scale_pop", 0.6, 0.3, "ease_out_back"),
-        ("text_block", "scale_in", 0.7, 0.4, "ease_out"),
-    ),
-    "info_emphasis": _seq(
-        ("character", "slide_up", 0.0, 0.45, "ease_out"),
-        ("text_block", "scale_in", 0.3, 0.5, "ease_out"),
-        ("icon", "bounce_in", 0.4, 0.4, "ease_out_back"),
-        ("bubble", "scale_pop", 0.5, 0.3, "ease_out_back"),
-    ),
-    "clock_tick": _seq(
-        ("character", "slide_up", 0.0, 0.5, "ease_out"),
-        ("icon", "bounce_in", 0.4, 0.4, "ease_out_back"),
-        ("bubble", "scale_pop", 0.5, 0.3, "ease_out_back"),
-        ("text_block", "fade", 0.6, 0.3, "linear"),
-    ),
-    # 标题卡类
-    "title_word_by_word": _seq(
-        ("text_block", "word_drop_in", 0.0, 0.8, "ease_out"),
-    ),
-    "title_scale_in": _seq(
-        ("text_block", "scale_in", 0.0, 0.4, "ease_out"),
-    ),
-    "title_highlight": _seq(
-        ("text_block", "fade", 0.0, 0.5, "linear"),
-    ),
-    # 退化
-    "fade_only": _seq(),  # 无步骤，由调用方用整图 0.3s 淡入
-}
-
 STATIC_HOLD_MIN = 0.3
-ANIMATION_WINDOW_RATIO = 0.8
+ANIMATION_WINDOW_RATIO = 0.6
 COMPRESSION_RATIO_MIN = 0.5
 FADE_ONLY_SEGMENT_MAX = 1.0
+STAGGER_MIN = 0.15
+STAGGER_MAX = 0.45
+FADE_DUR_MIN = 0.35
+FADE_DUR_MAX = 0.7
+
+
+def _single_layer_sequence(image_type: str) -> list[dict]:
+    """单图层退化：整图 reveal_fade。"""
+    return [{"layer": "full", "effect": "reveal_fade", "start": 0.0, "duration": 0.6, "easing": "ease_out"}]
 
 
 def get_template_for_image_type(image_type: str, template_override: str | None = None) -> str:
-    if template_override and template_override in TEMPLATE_SEQUENCES:
-        return template_override
-    return DEFAULT_TEMPLATE_BY_IMAGE_TYPE.get(image_type or "", "fade_only") or "fade_only"
+    return "spatial_reveal"
 
 
 def _build_sequence_from_template(
     template: str,
     layers: list[dict],
+    segment_duration: float = 3.0,
 ) -> list[dict]:
     """
-    根据模板与图层列表生成 sequence：[{layer, effect, start, duration, easing}, ...]。
-    layers 含 background；sequence 只含前景层，用 layer id 引用。
+    按空间排序生成 sequence（区域已在 layers.py 中排好序）。
+    间隔自适应：animation_window / 区域数，限制在 STAGGER_MIN ~ STAGGER_MAX。
+    渐显时长：区域少时从容（长 fade），区域多时紧凑（短 fade）。
     """
-    steps = TEMPLATE_SEQUENCES.get(template) or []
-    if not steps:
+    fg_layers = [lay for lay in layers
+                 if (lay.get("type") or "background").lower() != "background"]
+    if not fg_layers:
         return []
-    # 按 type 找 layer id（每个 type 取第一个）
-    by_type: dict[str, str] = {}
-    for lay in layers:
-        t = (lay.get("type") or "background").lower()
-        if t == "background":
-            continue
-        if t not in by_type:
-            by_type[t] = lay.get("id") or lay.get("type") or "layer"
+
+    n = len(fg_layers)
+    anim_window = max(0.5, segment_duration * ANIMATION_WINDOW_RATIO)
+
+    if n == 1:
+        fade_dur = round(min(FADE_DUR_MAX, anim_window), 3)
+        return [{
+            "layer": fg_layers[0].get("id") or "layer",
+            "effect": "reveal_fade",
+            "start": 0.0,
+            "duration": fade_dur,
+            "easing": "ease_out",
+        }]
+
+    stagger = anim_window / n
+    stagger = max(STAGGER_MIN, min(STAGGER_MAX, stagger))
+    fade_dur = round(max(FADE_DUR_MIN, min(FADE_DUR_MAX, stagger * 1.6)), 3)
+
     sequence: list[dict] = []
-    for layer_type, effect, start, duration, easing in steps:
-        lid = by_type.get(layer_type)
-        if not lid:
-            continue
+    for i, lay in enumerate(fg_layers):
+        lid = lay.get("id") or lay.get("type") or "layer"
         sequence.append({
             "layer": lid,
-            "effect": effect,
-            "start": start,
-            "duration": duration,
-            "easing": easing,
+            "effect": "reveal_fade",
+            "start": round(i * stagger, 3),
+            "duration": fade_dur,
+            "easing": "ease_out",
         })
     return sequence
 
@@ -200,24 +141,28 @@ def compute_animation_plan(
             "overflow_message": "片段过短，无动效",
         }
     if segment_duration < FADE_ONLY_SEGMENT_MAX or n_foreground <= 0 or template == "fade_only":
+        seq = _single_layer_sequence(image_type or "unknown")
+        total_s = max(s["start"] + s["duration"] for s in seq)
         return {
             "template": "fade_only",
             "overflow_action": "fade_only",
-            "sequence": [],
-            "total_animation_time": 0.3,
-            "static_hold_time": max(STATIC_HOLD_MIN, segment_duration - 0.3),
-            "overflow_message": "整图淡入",
+            "sequence": seq,
+            "total_animation_time": round(total_s, 2),
+            "static_hold_time": round(max(STATIC_HOLD_MIN, segment_duration - total_s), 2),
+            "overflow_message": "整图入场动效",
         }
 
-    sequence = _build_sequence_from_template(template, layers)
+    sequence = _build_sequence_from_template(template, layers, segment_duration)
     if not sequence:
+        seq = _single_layer_sequence(image_type or "unknown")
+        total_s = max(s["start"] + s["duration"] for s in seq)
         return {
             "template": "fade_only",
             "overflow_action": "fade_only",
-            "sequence": [],
-            "total_animation_time": 0.3,
-            "static_hold_time": max(STATIC_HOLD_MIN, segment_duration - 0.3),
-            "overflow_message": "整图淡入",
+            "sequence": seq,
+            "total_animation_time": round(total_s, 2),
+            "static_hold_time": round(max(STATIC_HOLD_MIN, segment_duration - total_s), 2),
+            "overflow_message": "整图入场动效",
         }
 
     total_raw = _total_animation_time(sequence)

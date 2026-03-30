@@ -42,12 +42,17 @@ def log_progress(msg: str) -> None:
     msg = msg.strip()
     if not msg:
         return
-    print(msg, file=sys.stderr, flush=True)
+    # Gradio 队列 worker / 子进程里 stderr 可能已断开，print 会报 [Errno 32] Broken pipe
+    try:
+        print(msg, file=sys.stderr, flush=True)
+    except OSError:
+        pass
     for p in (PROGRESS_FILE, _project_progress_file()):
         if p is None:
             continue
         try:
             with open(p, "a", encoding="utf-8") as f:
                 f.write(msg + "\n")
+                f.flush()
         except Exception:
             pass

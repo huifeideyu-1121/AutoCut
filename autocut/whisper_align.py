@@ -67,8 +67,7 @@ def _normalize(s: str) -> str:
 
 
 def _whisper_transcribe(audio_path: str | Path, model_size: str = "base") -> list[dict]:
-    """调用 Whisper，返回带 start/end/text 的 segments。仅英文。"""
-    # 强制使用项目内 .cache/whisper，避免 ~/.cache/whisper 无权限
+    """调用 Whisper，返回带 start/end/text/words 的 segments。"""
     project_root = Path(__file__).resolve().parent.parent
     download_root = project_root / ".cache" / "whisper"
     download_root.mkdir(parents=True, exist_ok=True)
@@ -81,17 +80,41 @@ def _whisper_transcribe(audio_path: str | Path, model_size: str = "base") -> lis
     result = model.transcribe(
         str(audio_path),
         language="en",
-        word_timestamps=False,
+        word_timestamps=True,
         verbose=False,
     )
     segments = result.get("segments") or []
-    return [{"start": s["start"], "end": s["end"], "text": (s.get("text") or "").strip()} for s in segments]
+    out = []
+    for s in segments:
+        seg = {
+            "start": s["start"],
+            "end": s["end"],
+            "text": (s.get("text") or "").strip(),
+        }
+        if "words" in s and s["words"]:
+            seg["words"] = [
+                {"word": (w.get("word") or "").strip(), "start": w["start"], "end": w["end"]}
+                for w in s["words"] if w.get("word", "").strip()
+            ]
+        out.append(seg)
+    return out
 
 
 def _segments_to_word_list(segments: list[dict]) -> list[dict]:
-    """将 segment 列表转为「词 + 时间」列表：无 word 时按空格切分并线性插值。"""
+    """
+    从 segments 提取词级时间戳列表。
+    优先使用 Whisper 原生 word_timestamps；无词级数据时回退到 segment 内线性插值。
+    """
     out: list[dict] = []
     for seg in segments:
+        words_data = seg.get("words")
+        if words_data:
+            for w in words_data:
+                word_text = (w.get("word") or "").strip()
+                if word_text:
+                    out.append({"word": word_text, "start": w["start"], "end": w["end"]})
+            continue
+        # 回退：无词级数据时线性插值
         text = (seg.get("text") or "").strip()
         s, e = seg.get("start", 0.0), seg.get("end", 0.0)
         if not text:
@@ -116,7 +139,7 @@ def transcribe_audio_to_words(
     """
     转写音频为带时间戳的词列表，供图片驱动分段对齐使用。
     返回 [{"word": str, "start": float, "end": float}, ...]。
-    base/small 无原生 word_timestamps，统一用 segment 切分+插值得到词级时间，保证兼容性。
+    启用 word_timestamps=True 获取 Whisper 原生词级时间戳。
     """
     segments = _whisper_transcribe(audio_path, model_size=model_size)
     return _segments_to_word_list(segments)

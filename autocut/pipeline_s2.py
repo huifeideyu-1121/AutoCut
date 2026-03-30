@@ -5,6 +5,7 @@ Sprint 2 管线：句子时间戳 + 图片文件夹 → LLM 分段 → 图文匹
 from __future__ import annotations
 
 import json
+import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
@@ -27,6 +28,7 @@ from .filename_match import (
 from .clip_match import assign_images_to_segments, subduration_by_semantic, _load_clip
 from .edl_build import build_edl
 from .edl_animation import enrich_edl_with_animation
+from .audio import load_audio_meta
 from .image_driven_align import parse_image_folder, align_image_texts_to_whisper
 from .whisper_align import transcribe_audio_to_words
 
@@ -179,8 +181,11 @@ def run_sprint2_pipeline(
         match_report=match_report or None,
     )
     _stage_log("动效扩展…")
-    # 程序化动效：为每 clip 写入 layers、animation（溢出处理与简单文案）
-    edl = enrich_edl_with_animation(edl, image_folder=image_folder, run_separation=False)
+    layers_base_dir = tempfile.mkdtemp(prefix="autocut_layers_")
+    edl = enrich_edl_with_animation(
+        edl, image_folder=image_folder, run_separation=True, layers_base_dir=layers_base_dir
+    )
+    edl["_layers_temp_dir"] = layers_base_dir
     _stage_log("Sprint2 完成，EDL 已就绪。")
 
     if output_edl_path:
@@ -204,11 +209,14 @@ def run_image_driven_pipeline(
     whisper_model: str = "base",
     match_threshold: float = 0.5,
     cancel_check: Callable[[], bool] | None = None,
+    sync_offset_seconds: float = 0.0,
+    enable_animation: bool = True,
 ) -> dict:
     """
     图片驱动管线：音频 + 图片文件夹 → Whisper 词级转写 → 图片文件名文本对齐 → EDL。
     片段数 = 图片数，无 LLM 调用，无外部 API 依赖。
     cancel_check: 可选，返回 True 时抛出 PipelineCancelledError 中止。
+    enable_animation: False 时跳过区域检测与动效扩展，图片静态展示。
     """
     if cancel_check and cancel_check():
         raise PipelineCancelledError("已取消")
@@ -216,7 +224,34 @@ def run_image_driven_pipeline(
     words = transcribe_audio_to_words(audio_path, model_size=whisper_model)
     if cancel_check and cancel_check():
         raise PipelineCancelledError("已取消")
+
+    # 优先用音频文件真实时长（与画面匹配的根本），多级回退并写入调试文件便于验证
+    duration_source = "whisper"
     audio_duration = words[-1]["end"] if words else 0.0
+    try:
+        audio_duration = load_audio_meta(audio_path).duration_seconds
+        duration_source = "pydub"
+    except Exception:
+        try:
+            from moviepy import AudioFileClip
+            audio_duration = float(AudioFileClip(str(audio_path)).duration)
+            duration_source = "moviepy"
+        except Exception:
+            try:
+                import subprocess
+                out = subprocess.run(
+                    ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(audio_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if out.returncode == 0 and out.stdout.strip():
+                    audio_duration = float(out.stdout.strip())
+                    duration_source = "ffprobe"
+            except Exception:
+                pass
+
+    _stage_log(f"音画同步: duration_source={duration_source}, duration_seconds={audio_duration:.3f}")
 
     _stage_log("解析图片文件名…")
     image_items = parse_image_folder(image_folder)
@@ -225,13 +260,19 @@ def run_image_driven_pipeline(
     if cancel_check and cancel_check():
         raise PipelineCancelledError("已取消")
 
-    _stage_log("文本-时间戳对齐…")
+    _stage_log("文本-时间戳对齐（含静音检测精修）…")
     aligned = align_image_texts_to_whisper(
         words,
         image_items,
         match_threshold=match_threshold,
         audio_duration=audio_duration,
+        audio_path=audio_path,
     )
+    if sync_offset_seconds != 0:
+        for s in aligned:
+            s["start_time"] = round(max(0, s["start_time"] + sync_offset_seconds), 2)
+            s["end_time"] = round(max(0, s["end_time"] + sync_offset_seconds), 2)
+        _stage_log(f"音画同步: 已应用偏移 sync_offset={sync_offset_seconds:+.2f}s")
 
     segments = [
         {"start_time": s["start_time"], "end_time": s["end_time"], "text": s.get("text", "")}
@@ -272,8 +313,17 @@ def run_image_driven_pipeline(
     )
     edl["unused_image_count"] = 0  # 图片驱动下全部使用
 
-    _stage_log("动效扩展…")
-    edl = enrich_edl_with_animation(edl, image_folder=image_folder, run_separation=False)
+    if cancel_check and cancel_check():
+        raise PipelineCancelledError("已取消")
+    if enable_animation:
+        _stage_log("动效扩展…")
+        layers_base_dir = tempfile.mkdtemp(prefix="autocut_layers_")
+        edl = enrich_edl_with_animation(
+            edl, image_folder=image_folder, run_separation=True, layers_base_dir=layers_base_dir
+        )
+        edl["_layers_temp_dir"] = layers_base_dir
+    else:
+        _stage_log("动效已关闭，跳过区域检测。")
     _stage_log("图片驱动管线完成，EDL 已就绪。")
 
     if output_edl_path:

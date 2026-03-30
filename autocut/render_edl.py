@@ -27,6 +27,7 @@ PREVIEW_WIDTH, PREVIEW_HEIGHT = 1280, 720
 RESOLUTION_PRESETS: dict[str, tuple[int, int]] = {
     "720p": (1280, 720),
     "1080p": (1920, 1080),
+    "1080x1920": (1080, 1920),
     "2k": (2560, 1440),
     "4k": (3840, 2160),
 }
@@ -123,8 +124,8 @@ def render_edl_to_mp4(
             continue
         layers = c.get("layers")
         animation = c.get("animation")
+        use_animation = False
         if layers and animation:
-            from .render_animation import make_animation_clip
             layers_resolved = []
             for lay in layers:
                 f = lay.get("file")
@@ -134,16 +135,23 @@ def render_edl_to_mp4(
                 if not p.is_absolute():
                     p = (base / p).resolve()
                 layers_resolved.append({**lay, "file": str(p)})
-            kb_clip = make_animation_clip(
-                layers_resolved,
-                duration,
-                template=animation.get("template", "fade_only"),
-                animation=animation,
-                fps=fps,
-                width=width,
-                height=height,
-            )
-        else:
+            first_file = layers_resolved[0].get("file") if layers_resolved else ""
+            if first_file and Path(first_file).exists():
+                use_animation = True
+                from .render_animation import make_animation_clip
+                kb_clip = make_animation_clip(
+                    layers_resolved,
+                    duration,
+                    template=animation.get("template", "fade_only"),
+                    animation=animation,
+                    fps=fps,
+                    width=width,
+                    height=height,
+                )
+            else:
+                if first_file:
+                    _stage_log(f"动效图层文件不存在，回退 Ken Burns: {first_file[:80]}...")
+        if not use_animation:
             kb_clip = make_ken_burns_clip(
                 c["image_path"],
                 duration,

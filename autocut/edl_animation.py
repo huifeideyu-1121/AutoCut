@@ -1,6 +1,6 @@
 """
 EDL 动效扩展：为每个 clip 写入 layers、animation（含溢出处理与简单文案）。
-元素分离与动效编排在服务端完成；前端仅展示类型、溢出标记、切换模板/关闭。
+使用区域遮罩渐显方案：detect_regions 检测 bbox + inpaint 背景，渲染时用矩形遮罩揭露。
 """
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .animation_templates import compute_animation_plan
-from .layers import separate_image_to_layers
+from .layers import detect_regions
 from .images import detect_image_style
 
 
@@ -20,8 +20,8 @@ def enrich_edl_with_animation(
 ) -> dict:
     """
     在原 EDL 上为每个 clip 增加 layers、animation 字段（不删改已有字段）。
-    run_separation: 是否执行元素分离；为 False 时每 clip 仅单图层（整图）。
-    layers_base_dir: run_separation 为 True 时，各 clip 的图层 PNG 写出到此目录下 clip_<id> 子目录。
+    run_separation: True 时执行区域检测 + inpaint 背景；False 时每 clip 仅单图层。
+    layers_base_dir: 存放 inpainted 背景 PNG 的基目录。
     """
     base = Path(image_folder) if image_folder else Path(".")
     segments = edl.get("segments") or []
@@ -37,15 +37,31 @@ def enrich_edl_with_animation(
             if duration <= 0:
                 duration = 3.0
 
-            image_type = c.get("image_type") or detect_image_style(path, use_image_hint=False)
+            image_type = c.get("image_type") or detect_image_style(path, use_image_hint=True)
             c["image_type"] = image_type
 
             layers: list[dict] = []
             if run_separation and layers_base_dir:
-                out_dir = Path(layers_base_dir) / f"clip_{c.get('clip_id', len(layers))}"
-                layers = separate_image_to_layers(path, output_dir=out_dir)
-                for lay in layers:
-                    lay["file"] = str(Path(lay["file"]).resolve())
+                out_dir = Path(layers_base_dir) / f"clip_{c.get('clip_id', 0)}"
+                result = detect_regions(path, output_dir=out_dir, image_type=image_type)
+                regions = result.get("regions") or []
+                bg_file = result.get("background_file", str(path))
+                orig_file = result.get("original_file", str(path))
+
+                label_map = result.get("label_map_file", "")
+
+                if regions:
+                    layers.append({"id": "bg", "type": "background", "file": bg_file,
+                                   "label_map_file": label_map})
+                    for r in regions:
+                        layers.append({
+                            "id": r["id"],
+                            "type": r["type"],
+                            "file": orig_file,
+                            "bbox": r["bbox"],
+                        })
+                else:
+                    layers = [{"id": "full", "type": "background", "file": str(path)}]
             else:
                 layers = [{"id": "full", "type": "background", "file": str(path)}]
 

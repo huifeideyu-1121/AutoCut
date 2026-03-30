@@ -9,6 +9,10 @@ dist/
 build/
 # 运行时进度文件（tail -f 用）
 autocut_progress.txt
+# 当前会话 EDL（分析/加载后写入，供预览导出用）
+autocut_current_edl.json
+# 音画同步调试：分析后写入 duration_source / duration_seconds
+autocut_sync_debug.txt
 # 导出/预览生成文件
 autocut_output.mp4
 autocut_preview.mp4

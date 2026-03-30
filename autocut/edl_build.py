@@ -84,7 +84,7 @@ def build_edl(
                 "ken_burns": ken_burns,
                 "transition_in": trans,
                 "transition_duration": round(trans_dur, 2),
-                "image_type": detect_image_style(img_path, use_image_hint=False),
+                "image_type": detect_image_style(img_path, use_image_hint=True),
             }
             if k == 0 and seg_match:
                 if seg_match.get("image_index") is not None:
@@ -111,8 +111,8 @@ def build_edl(
         edl_segments.append(seg_payload)
 
     total_images = len(image_paths)
-    used = sum(len(a) for a in assignments)
-    unused_count = max(0, total_images - used)
+    used_indices = {idx for a in assignments for idx in a}
+    unused_count = max(0, total_images - len(used_indices))
 
     out: dict = {
         "segments": edl_segments,

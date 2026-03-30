@@ -10,6 +10,7 @@ def _log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 import atexit
+import html
 import json
 import os
 import shutil
@@ -19,16 +20,81 @@ import time
 from pathlib import Path
 from typing import Any
 
+# 必须在 import gradio 之前 patch，否则 Gradio 内部已缓存原始 get_type，patch 无效
+def _patch_gradio_client_bool_schema():
+    try:
+        import gradio_client.utils as utils
+        if not getattr(utils, "_autocut_patched", False):
+            _orig = getattr(utils, "get_type", None)
+            if callable(_orig):
+                def _get_type(schema):
+                    if isinstance(schema, bool):
+                        return "boolean"
+                    return _orig(schema)
+                utils.get_type = _get_type
+                utils._autocut_patched = True
+    except Exception:
+        pass
+_patch_gradio_client_bool_schema()
+
 _log("AutoCut: 正在加载 Gradio...")
 import gradio as gr
 
-# run_analysis 同步执行时实时更新此状态，gr.Timer 每 3 秒读取并刷新前端 Status 框
+# run_analysis 同步执行时实时更新此状态，gr.Timer 每 2 秒读取并刷新前端 Status 框
 _analysis_status: list[str] = [""]
 
 # Stop 按钮置 True 后，run_analysis 的轮询循环与 pipeline 内会检查并退出
 _cancel_requested: list[bool] = [False]
 
 _temp_dirs: list[Path] = []
+
+# ---- 批量生成全局状态 ----
+_batch_status: dict = {}
+_batch_cancel: list[bool] = [False]
+_batch_running: list[bool] = [False]
+_batch_scan_result: list[list[dict]] = [[]]
+# 后台线程完成后写入摘要，供 Timer 刷到「状态」框
+_batch_status_line: list[str] = [""]
+_batch_result_holder: dict = {}
+
+# 完整 EDL 写入项目目录下固定文件，供预览/导出读取，避免 State 截断与多 worker 不共享内存导致无动效
+def _current_edl_file() -> Path:
+    return Path(__file__).resolve().parent.parent / "autocut_current_edl.json"
+
+
+def _read_current_edl() -> dict | None:
+    """从项目目录读取当前 EDL 文件（分析或加载后写入），保证含完整 layers/animation。"""
+    p = _current_edl_file()
+    if not p.is_file():
+        return None
+    try:
+        raw = p.read_text(encoding="utf-8")
+        edl = json.loads(raw)
+        if edl and edl.get("segments"):
+            return edl
+    except Exception:
+        pass
+    return None
+
+
+def _write_current_edl(edl: dict) -> None:
+    """分析完成或加载工程后写入完整 EDL，供预览/导出使用。"""
+    try:
+        from .progress_log import log_progress
+        p = _current_edl_file()
+        p.write_text(
+            json.dumps(edl, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        n_clips = sum(len(seg.get("clips", [])) for seg in edl.get("segments", []))
+        n_with_layers = sum(1 for seg in edl.get("segments", []) for c in seg.get("clips", []) if c.get("layers"))
+        log_progress(f"[AutoCut] 已写入 EDL: {p} (clips={n_clips}, 含 layers 的 clip={n_with_layers})")
+    except Exception as e:
+        try:
+            from .progress_log import log_progress
+            log_progress(f"[AutoCut] 写入 EDL 文件失败: {e}")
+        except Exception:
+            _log(f"[AutoCut] 写入 EDL 文件失败: {e}")
 
 
 def _track_temp_dir(d: Path) -> None:
@@ -48,7 +114,24 @@ atexit.register(_cleanup_temp_dirs)
 
 
 def _get_analysis_status() -> str:
-    """供 gr.Timer 定时读取，用于刷新 Status 框显示当前步骤。"""
+    """供 gr.Timer 定时读取，用于刷新 Status 框。优先从进度文件读（队列/非队列都可见），否则用内存状态。"""
+    try:
+        from .progress_log import _project_progress_file, PROGRESS_FILE
+        for path in (_project_progress_file(), PROGRESS_FILE):
+            if path is None or not path.exists():
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+                lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+                if lines:
+                    last = lines[-1]
+                    if last.startswith("[AutoCut] "):
+                        return last
+                    return last
+            except Exception:
+                continue
+    except Exception:
+        pass
     return _analysis_status[0] if _analysis_status else ""
 
 
@@ -56,23 +139,6 @@ def _do_stop() -> str:
     """Stop 按钮：请求取消当前分析，由 run_analysis 轮询检测。"""
     _cancel_requested[0] = True
     return "已请求停止，请稍候…"
-
-# 规避 Gradio 4.44 在 get_api_info 时对 bool schema 的 TypeError (gradio_client/utils.py get_type)
-def _patch_gradio_client_bool_schema():
-    try:
-        import gradio_client.utils as utils
-        if not getattr(utils, "_autocut_patched", False):
-            _orig = getattr(utils, "get_type", None)
-            if callable(_orig):
-                def _get_type(schema):
-                    if isinstance(schema, bool):
-                        return "boolean"
-                    return _orig(schema)
-                utils.get_type = _get_type
-                utils._autocut_patched = True
-    except Exception:
-        pass
-_patch_gradio_client_bool_schema()
 
 
 def _natural_sort_key(name: str) -> tuple:
@@ -114,7 +180,7 @@ def _save_uploads_to_temp(md_file, audio_file, image_files) -> tuple[Path | None
     return md_path, audio_path, img_dir if image_files else None
 
 
-def _analysis_worker(audio_path, image_folder, result, cancel_check):
+def _analysis_worker(audio_path, image_folder, result, cancel_check, sync_offset_seconds=0.0):
     """后台线程：图片驱动分段（Whisper 词级 + 图片文本对齐），无 LLM。cancel_check() 为 True 时退出。"""
     from .progress_log import log_progress
     try:
@@ -134,6 +200,7 @@ def _analysis_worker(audio_path, image_folder, result, cancel_check):
             whisper_model="base",
             match_threshold=0.5,
             cancel_check=lambda: _cancel_requested[0],
+            sync_offset_seconds=float(sync_offset_seconds or 0),
         )
         for seg in edl.get("segments", []):
             for c in seg.get("clips", []):
@@ -151,6 +218,8 @@ def _analysis_worker(audio_path, image_folder, result, cancel_check):
         result["edl"] = edl
         result["error"] = ""
         result["pct"] = 1.0
+        # 分析线程内立即写入完整 EDL 到项目目录，供预览/导出读取（避免 State 或多 worker 导致丢失 layers）
+        _write_current_edl(edl)
     except PipelineCancelledError:
         _analysis_status[0] = "任务已取消"
         log_progress("[AutoCut] 任务已取消")
@@ -166,30 +235,21 @@ def _analysis_worker(audio_path, image_folder, result, cancel_check):
         result["done"] = True
 
 
-def run_analysis(md_file, audio_file, image_files, api_key, match_strategy, match_threshold, exclusive_match, progress=gr.Progress()):
+def run_analysis(edl_state, md_file, audio_file, image_files, api_key, match_strategy, match_threshold, exclusive_match, sync_offset, progress=gr.Progress()):
     """启动后台分析线程，主线程轮询进度并通过 gr.Progress 推送到前端。"""
-    _dbg = "/tmp/autocut_debug.txt"
-    try:
-        with open(_dbg, "a") as _f:
-            import datetime as _dt
-            _f.write(f"[{_dt.datetime.now()}] run_analysis CALLED md={md_file!r} audio={audio_file!r} imgs={type(image_files).__name__}({len(image_files) if isinstance(image_files, list) else '?'})\n")
-    except Exception:
-        pass
+    # 新分析开始时清理上一轮的图层临时目录，避免占用磁盘；本次分析的图层目录在下次分析时再清
+    if edl_state and isinstance(edl_state, dict):
+        prev_layers = edl_state.get("_layers_temp_dir")
+        if prev_layers and Path(prev_layers).is_dir():
+            try:
+                shutil.rmtree(prev_layers, ignore_errors=True)
+            except Exception:
+                pass
 
     from .progress_log import log_progress, PROGRESS_FILE, _project_progress_file
     if not audio_file:
-        try:
-            with open(_dbg, "a") as _f:
-                _f.write("  -> EARLY RETURN: missing audio\n")
-        except Exception:
-            pass
         return None, "请上传音频文件。"
     if not image_files:
-        try:
-            with open(_dbg, "a") as _f:
-                _f.write("  -> EARLY RETURN: missing images\n")
-        except Exception:
-            pass
         return None, "请上传至少一张图片。"
 
     _cancel_requested[0] = False
@@ -208,10 +268,11 @@ def run_analysis(md_file, audio_file, image_files, api_key, match_strategy, matc
     if not audio_path or not image_folder:
         return None, "文件保存失败，请重新上传音频与图片。"
 
+    sync_sec = float(sync_offset) if sync_offset is not None else 0.0
     result = {"edl": None, "error": "", "done": False, "step": "init", "pct": 0.1}
     t = threading.Thread(
         target=_analysis_worker,
-        args=(audio_path, image_folder, result, lambda: _cancel_requested[0]),
+        args=(audio_path, image_folder, result, lambda: _cancel_requested[0], sync_sec),
         daemon=True,
     )
     t.start()
@@ -234,7 +295,8 @@ def run_analysis(md_file, audio_file, image_files, api_key, match_strategy, matc
     if result["error"]:
         return None, result["error"]
     progress(1.0, desc="分析完成")
-    return result["edl"], ""
+    edl = result["edl"]
+    return edl, ""
 
 
 def build_edl_html(edl: dict | None, filter_need_confirm: bool = False) -> str:
@@ -253,6 +315,15 @@ def build_edl_html(edl: dict | None, filter_need_confirm: bool = False) -> str:
             status = seg.get("match_status") or c.get("match_status") or ""
             score = seg.get("match_score") if seg.get("match_score") is not None else c.get("match_score")
             anim = c.get("animation") or {}
+            anim_template = anim.get("template", "")
+            anim_seq_len = len(anim.get("sequence", []))
+            anim_time = anim.get("total_animation_time", 0)
+            if anim_template and anim_seq_len > 0:
+                anim_display = f"{anim_template}({anim_seq_len}区域,{anim_time:.1f}s)"
+            elif anim_template:
+                anim_display = anim_template
+            else:
+                anim_display = "无"
             rows.append({
                 "start": c.get("start_time", 0),
                 "end": c.get("end_time", 0),
@@ -263,7 +334,7 @@ def build_edl_html(edl: dict | None, filter_need_confirm: bool = False) -> str:
                 "status": status,
                 "score": score,
                 "image_type": c.get("image_type", ""),
-                "overflow_message": anim.get("overflow_message", ""),
+                "anim_display": anim_display,
             })
     if filter_need_confirm:
         rows = [r for r in rows if r["status"] in ("yellow", "red")]
@@ -296,10 +367,8 @@ def build_edl_html(edl: dict | None, filter_need_confirm: bool = False) -> str:
         html += f"<tr><td>{start_f}s</td><td>{end_f}s</td><td>{r.get('image', '')}</td><td>{r.get('text', '')}</td>"
         html += status_cell(r.get("status"), r.get("score"))
         itype = r.get("image_type") or ""
-        omsg = r.get("overflow_message") or ""
-        if omsg and omsg != "无":
-            omsg = f"<span style='color:#b45309' title='溢出'>{omsg}</span>"
-        html += f"<td>{itype}</td><td>{omsg}</td><td>{r.get('effect', '')}</td><td>{r.get('trans', '')}</td></tr>"
+        anim_disp = r.get("anim_display") or "无"
+        html += f"<td>{itype}</td><td>{anim_disp}</td><td>{r.get('effect', '')}</td><td>{r.get('trans', '')}</td></tr>"
     html += "</table>"
     return html
 
@@ -311,10 +380,18 @@ def _project_preview_path() -> Path:
 
 def do_preview(edl_json, md_file, audio_file, image_files, progress=gr.Progress()):
     """生成 720p 预览视频并返回路径。需要当前 EDL + 原始素材（用于临时目录）。"""
-    if not edl_json:
+    edl_from_file = _read_current_edl()
+    edl_to_use = edl_from_file or edl_json
+    if not edl_to_use:
         return None, "No EDL. Run analysis first."
     if not audio_file or not image_files:
         return None, "Re-upload audio and images for preview."
+    n_with_layers = sum(1 for seg in edl_to_use.get("segments", []) for c in seg.get("clips", []) if c.get("layers"))
+    try:
+        from .progress_log import log_progress
+        log_progress(f"[AutoCut] 预览使用 EDL: 来自文件={edl_from_file is not None}, 含 layers 的 clip 数={n_with_layers}")
+    except Exception:
+        pass
     try:
         progress(0.1, desc="Preparing...")
         md_path, audio_path, image_folder = _save_uploads_to_temp(md_file, audio_file, image_files)
@@ -322,7 +399,7 @@ def do_preview(edl_json, md_file, audio_file, image_files, progress=gr.Progress(
             return None, "Need images."
         tmp = image_folder.parent
         edl_path = tmp / "preview_edl.json"
-        edl_path.write_text(json.dumps(edl_json, ensure_ascii=False, indent=2), encoding="utf-8")
+        edl_path.write_text(json.dumps(edl_to_use, ensure_ascii=False, indent=2), encoding="utf-8")
         out_path = tmp / "preview_720p.mp4"
         from .render_edl import render_edl_to_mp4, PREVIEW_WIDTH, PREVIEW_HEIGHT
 
@@ -348,7 +425,8 @@ def do_preview(edl_json, md_file, audio_file, image_files, progress=gr.Progress(
 
 def do_export(edl_json, md_file, audio_file, image_files, out_name, progress=gr.Progress()):
     """导出 1080p MP4 到指定路径。"""
-    if not edl_json:
+    edl_to_use = _read_current_edl() or edl_json
+    if not edl_to_use:
         return None, "No EDL. Run analysis first."
     if not audio_file or not image_files:
         return None, "Re-upload audio and images for export."
@@ -362,7 +440,7 @@ def do_export(edl_json, md_file, audio_file, image_files, out_name, progress=gr.
             return None, "Need images."
         tmp = image_folder.parent
         edl_path = tmp / "export_edl.json"
-        edl_path.write_text(json.dumps(edl_json, ensure_ascii=False, indent=2), encoding="utf-8")
+        edl_path.write_text(json.dumps(edl_to_use, ensure_ascii=False, indent=2), encoding="utf-8")
         out_path = Path(out_name).resolve()
         from .render_edl import render_edl_to_mp4
         from .render_ken_burns import WIDTH as EXPORT_W, HEIGHT as EXPORT_H
@@ -389,6 +467,7 @@ def save_project(edl_json):
     if not edl_json:
         return ""
     edl_copy = json.loads(json.dumps(edl_json))
+    edl_copy.pop("_layers_temp_dir", None)
     for seg in edl_copy.get("segments", []):
         for c in seg.get("clips", []):
             for key in ("image_path", "image"):
@@ -410,14 +489,239 @@ def load_project(file_obj):
     try:
         raw = Path(path).read_text(encoding="utf-8")
         edl = json.loads(raw)
+        _write_current_edl(edl)  # 后续预览/导出从文件读取本次加载的 EDL
         return edl, "Project loaded. Re-upload audio and images to preview or export."
     except Exception as e:
         return None, str(e)
 
 
+def _do_scan_batch(input_dir: str) -> str:
+    """扫描批量输入文件夹，返回 HTML 摘要。"""
+    input_dir = (input_dir or "").strip()
+    if not input_dir:
+        return "<p style='color:#b91c1c'>请输入批量素材文件夹路径。</p>"
+    try:
+        from .batch_runner import scan_and_validate
+        projects = scan_and_validate(input_dir)
+        _batch_scan_result[0] = projects
+    except Exception as e:
+        _batch_scan_result[0] = []
+        return f"<p style='color:#b91c1c'>扫描失败: {e}</p>"
+
+    valid = [p for p in projects if p["status"] == "valid"]
+    skipped = [p for p in projects if p["status"] == "skipped"]
+
+    html = f"<p><strong>扫描完成：发现 {len(projects)} 个项目</strong></p>"
+    html += f"<p style='color:#15803d'>可处理：{len(valid)} 个</p>"
+    if skipped:
+        html += f"<p style='color:#b45309'>素材不完整，将跳过：{len(skipped)} 个</p><ul>"
+        for s in skipped:
+            html += f"<li>{s['name']}: {s.get('reason', '未知原因')}</li>"
+        html += "</ul>"
+    if not valid:
+        html += "<p style='color:#b91c1c'>没有可处理的项目。</p>"
+    return html
+
+
+def _run_batch(input_dir, output_dir, resolution, fps, animation_style, parallel_count):
+    """Gradio 按钮回调：仅启动后台线程，立即返回。禁止在回调里 while 阻塞，否则队列会显示 queue:1/1 数小时且前端假死。"""
+    if _batch_running[0]:
+        return "批量生成正在运行中，请等待完成或点击取消。"
+    projects = _batch_scan_result[0]
+    if not projects:
+        return "请先点击「扫描素材」。"
+    valid = [p for p in projects if p["status"] == "valid"]
+    if not valid:
+        return "没有可处理的项目，请检查素材文件夹。"
+
+    _batch_cancel[0] = False
+    _batch_running[0] = True
+    _batch_status.clear()
+    _batch_status_line[0] = ""
+    _batch_result_holder.clear()
+    _batch_result_holder.update({"results": None, "error": "", "done": False, "report": None})
+
+    output_dir = (output_dir or "").strip() or "batch_output"
+    settings = {
+        "resolution": resolution or "1080p",
+        "fps": int(fps) if fps else 30,
+        "animation_style": "auto" if animation_style == "自动" else "off",
+        "parallel_count": max(1, int(parallel_count or 2)),
+        "output_dir": str(Path(output_dir).resolve()),
+    }
+
+    import time as _time
+    from .batch_runner import batch_generate, generate_report
+
+    batch_start = _time.time()
+
+    def _worker():
+        try:
+            results = batch_generate(projects, settings, _batch_status, _batch_cancel)
+            report = generate_report(projects, results, settings["output_dir"], batch_start)
+            _batch_result_holder["results"] = results
+            _batch_result_holder["report"] = report
+        except Exception as e:
+            _batch_result_holder["error"] = str(e)
+        finally:
+            _batch_result_holder["done"] = True
+            _batch_running[0] = False
+            if _batch_result_holder.get("error"):
+                _batch_status_line[0] = f"批量生成出错: {_batch_result_holder['error']}"
+            else:
+                rep = _batch_result_holder.get("report") or {}
+                outp = settings["output_dir"]
+                _batch_status_line[0] = (
+                    f"批量生成完成！成功 {rep.get('succeeded', 0)} 个，"
+                    f"失败 {rep.get('failed', 0)} 个，"
+                    f"跳过 {rep.get('skipped', 0)} 个，"
+                    f"总耗时 {rep.get('total_duration', '?')}。"
+                    f"\n报告: {outp}/batch_report.json"
+                )
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return (
+        "已开始后台批量生成。请查看下方进度表与「状态」；"
+        "实时日志见终端或 tail -f autocut_progress.txt。"
+    )
+
+
+def _do_cancel_batch() -> str:
+    _batch_cancel[0] = True
+    return "已请求取消，当前正在处理的项目将完成后停止…"
+
+
+def _render_batch_progress() -> str:
+    """Timer 定时调用，生成批量进度 HTML 面板。"""
+    # 刚点「开始」时 _batch_status 可能尚未写入，不能误判为「尚未开始」
+    if not _batch_running[0] and not _batch_status:
+        return "<p>尚未开始批量生成。</p>"
+    if _batch_running[0] and not _batch_status:
+        return "<p>批量任务已启动，正在准备…</p>"
+
+    phase = _batch_status.get("_phase", "")
+    total = _batch_status.get("_total", 0)
+    completed = _batch_status.get("_completed", 0)
+
+    html = f"<p><strong>批量生成进度（{phase}）：{completed} / {total}</strong></p>"
+    html += '<table border="1" cellpadding="6" style="border-collapse:collapse;width:100%">'
+    html += "<tr><th>项目</th><th>状态</th><th>进度</th></tr>"
+
+    for key, val in sorted(_batch_status.items()):
+        if key.startswith("_"):
+            continue
+        if not isinstance(val, dict):
+            continue
+        status = val.get("status", "")
+        prog = val.get("progress", 0)
+        bar_pct = int(prog * 100)
+
+        if "完成" in status or val.get("phase") == "done":
+            color = "#15803d"
+            bar_color = "#22c55e"
+        elif "失败" in status or val.get("phase") == "failed":
+            color = "#b91c1c"
+            bar_color = "#ef4444"
+        elif "渲染中" in status or "分析中" in status:
+            color = "#2563eb"
+            bar_color = "#3b82f6"
+        else:
+            color = "#6b7280"
+            bar_color = "#9ca3af"
+
+        elapsed = val.get("elapsed", "")
+        elapsed_str = f" ({elapsed}s)" if elapsed else ""
+        bar_html = (
+            f'<div style="background:#e5e7eb;border-radius:4px;height:18px;width:100%">'
+            f'<div style="background:{bar_color};height:100%;width:{bar_pct}%;border-radius:4px;'
+            f'min-width:2px;transition:width 0.3s"></div></div>'
+        )
+        html += (
+            f"<tr><td>{key}</td>"
+            f"<td style='color:{color}'>{status}{elapsed_str}</td>"
+            f"<td style='width:30%'>{bar_html}</td></tr>"
+        )
+
+    html += "</table>"
+    return html
+
+
+def _poll_batch_tab() -> str:
+    """Timer：只刷新批量进度 HTML（勿与「开始」按钮共写同一 Textbox，否则 Gradio 下按钮可能无响应）。"""
+    body = _render_batch_progress()
+    if _batch_status_line[0]:
+        esc = html.escape(_batch_status_line[0])
+        # 完成摘要里也会含「失败 N 个」，不能仅凭「失败」判断
+        err = _batch_status_line[0].startswith("批量生成出错")
+        if err:
+            banner = (
+                f"<div style='margin-bottom:8px;padding:8px;border:1px solid #fecaca;"
+                f"background:#fef2f2;border-radius:6px;white-space:pre-wrap'>{esc}</div>"
+            )
+        else:
+            banner = (
+                f"<div style='margin-bottom:8px;padding:8px;border:1px solid #bbf7d0;"
+                f"background:#f0fdf4;border-radius:6px;white-space:pre-wrap'>{esc}</div>"
+            )
+        return banner + body
+    return body
+
+
+def _render_batch_report(output_dir: str) -> str:
+    """读取 batch_report.json 生成 HTML 报告。"""
+    output_dir = (output_dir or "").strip() or "batch_output"
+    report_path = Path(output_dir).resolve() / "batch_report.json"
+    if not report_path.exists():
+        return "<p>尚无报告。请先运行批量生成。</p>"
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except Exception as e:
+        return f"<p style='color:#b91c1c'>读取报告失败: {e}</p>"
+
+    html = "<h3>批量生成报告</h3>"
+    html += (
+        f"<p>总计: {report.get('total', 0)} 个项目 | "
+        f"成功: {report.get('succeeded', 0)} | "
+        f"失败: {report.get('failed', 0)} | "
+        f"跳过: {report.get('skipped', 0)} | "
+        f"总耗时: {report.get('total_duration', '?')}</p>"
+    )
+    html += '<table border="1" cellpadding="6" style="border-collapse:collapse;width:100%">'
+    html += "<tr><th>项目</th><th>状态</th><th>耗时</th><th>视频时长</th><th>片段数</th><th>匹配率</th><th>备注</th></tr>"
+    for p in report.get("projects", []):
+        status = p.get("status", "")
+        if status == "success":
+            s_color = "#15803d"
+            s_label = "成功"
+        elif status == "failed":
+            s_color = "#b91c1c"
+            s_label = "失败"
+        elif status in ("skipped", "skipped_existing"):
+            s_color = "#b45309"
+            s_label = "跳过"
+        else:
+            s_color = "#6b7280"
+            s_label = status
+        mr = p.get("match_rate")
+        mr_str = f"{mr:.0%}" if mr is not None else ""
+        reason = p.get("reason", "")
+        html += (
+            f"<tr><td>{p.get('name', '')}</td>"
+            f"<td style='color:{s_color};font-weight:bold'>{s_label}</td>"
+            f"<td>{p.get('duration', '')}</td>"
+            f"<td>{p.get('video_length', '')}</td>"
+            f"<td>{p.get('segments', '')}</td>"
+            f"<td>{mr_str}</td>"
+            f"<td>{reason}</td></tr>"
+        )
+    html += "</table>"
+    return html
+
+
 def create_app():
     with gr.Blocks(title="AutoCut", theme=gr.themes.Soft()) as app:
-        app.queue(default_concurrency_limit=2)  # 允许 Stop 与分析同时被处理
+        # Timer 定时任务若走队列，会与「选择文件夹」等操作抢并发（默认 2 时易被占满）
+        app.queue(default_concurrency_limit=6)
         gr.Markdown("# AutoCut — 智能语义视频")
         edl_state = gr.State(None)
 
@@ -442,6 +746,14 @@ def create_app():
                         choices=["独占（每张图只用一次）", "贪心（可重复使用）"],
                         value="独占（每张图只用一次）",
                     )
+                    sync_offset_in = gr.Number(
+                        value=0,
+                        minimum=-5,
+                        maximum=5,
+                        step=0.5,
+                        label="音画同步偏移(秒)",
+                        info="画面提前切时填正数(如 1.5)，延后切时填负数。先跑分析再预览/导出生效。",
+                    )
                 with gr.Row():
                     run_btn = gr.Button("Run Analysis", variant="primary")
                     stop_btn = gr.Button("Stop", variant="stop")
@@ -459,11 +771,17 @@ def create_app():
                 status_out = gr.Textbox(label="Status", interactive=False, placeholder="点击 Run Analysis 后这里会显示当前步骤（或请看终端）…")
                 err_out = gr.Textbox(label="Error", interactive=False, visible=True)
                 status_timer = gr.Timer(value=2, active=True)
-                status_timer.tick(fn=_get_analysis_status, outputs=[status_out], concurrency_limit=None)
+                status_timer.tick(
+                    fn=_get_analysis_status,
+                    outputs=[status_out],
+                    concurrency_limit=None,
+                    queue=False,
+                    show_progress="hidden",
+                )
                 stop_click = stop_btn.click(fn=_do_stop, outputs=[status_out])
                 run_btn.click(
                     fn=run_analysis,
-                    inputs=[md_in, audio_in, img_in, api_key_in, match_strategy_in, match_threshold_in, exclusive_in],
+                    inputs=[edl_state, md_in, audio_in, img_in, api_key_in, match_strategy_in, match_threshold_in, exclusive_in, sync_offset_in],
                     outputs=[edl_state, err_out],
                     cancels=[stop_click],
                 )
@@ -508,6 +826,126 @@ def create_app():
                 load_status = gr.Textbox(label="Load status", interactive=False)
                 load_btn.click(fn=load_project, inputs=[load_file], outputs=[edl_state, load_status])
 
+            with gr.Tab("5. 批量生成"):
+                gr.Markdown(
+                    "**批量生成**：将多个视频项目放在同一文件夹下，一键生成全部视频。\n\n"
+                    "每个子文件夹 = 一个视频项目，需包含：1 个音频文件 + 1 个 `images/` 图片文件夹（`.md` 逐字稿可选）。"
+                )
+                with gr.Row():
+                    batch_input_in = gr.Textbox(
+                        label="批量输入文件夹",
+                        placeholder="/path/to/batch_input",
+                        info="包含多个视频项目子文件夹的目录",
+                    )
+                    batch_input_browse = gr.Button("📂 选择", scale=0, min_width=80)
+                    batch_output_in = gr.Textbox(
+                        label="输出文件夹",
+                        value="batch_output",
+                        info="生成的 MP4 和报告保存位置",
+                    )
+                    batch_output_browse = gr.Button("📂 选择", scale=0, min_width=80)
+                with gr.Row():
+                    batch_resolution = gr.Dropdown(
+                        label="分辨率",
+                        choices=["720p", "1080p", "2k"],
+                        value="1080p",
+                    )
+                    batch_fps = gr.Dropdown(
+                        label="帧率",
+                        choices=["24", "30"],
+                        value="30",
+                    )
+                    batch_animation = gr.Dropdown(
+                        label="动效风格",
+                        choices=["自动", "关闭动效"],
+                        value="自动",
+                        info="自动=区域遮罩渐显；关闭=静态展示",
+                    )
+                    _cpu_count = os.cpu_count() or 4
+                    batch_parallel = gr.Slider(
+                        minimum=1,
+                        maximum=_cpu_count,
+                        value=max(1, _cpu_count // 2),
+                        step=1,
+                        label="并行数",
+                        info=f"本机 {_cpu_count} 核，默认 {max(1, _cpu_count // 2)} 并行",
+                    )
+
+                with gr.Row():
+                    scan_btn = gr.Button("扫描素材", variant="secondary")
+                    batch_start_btn = gr.Button("开始批量生成", variant="primary")
+                    batch_cancel_btn = gr.Button("取消", variant="stop")
+
+                def _browse_folder():
+                    try:
+                        import subprocess, platform
+                        if platform.system() == "Darwin":
+                            result = subprocess.run(
+                                ["osascript", "-e",
+                                 'POSIX path of (choose folder with prompt "选择文件夹")'],
+                                capture_output=True, text=True, timeout=60,
+                            )
+                            folder = result.stdout.strip().rstrip("/")
+                            return folder if folder else gr.update()
+                        return gr.update()
+                    except Exception:
+                        return gr.update()
+
+                batch_input_browse.click(
+                    fn=_browse_folder,
+                    outputs=[batch_input_in],
+                    queue=False,
+                    show_progress="hidden",
+                )
+                batch_output_browse.click(
+                    fn=_browse_folder,
+                    outputs=[batch_output_in],
+                    queue=False,
+                    show_progress="hidden",
+                )
+
+                scan_result_html = gr.HTML(value="<p>输入文件夹路径后点击「扫描素材」。</p>")
+                # 扫描仅读目录，必须不走队列，否则会在「开始批量生成 / Run Analysis」等长任务后面排队，界面一直转圈
+                scan_btn.click(
+                    fn=_do_scan_batch,
+                    inputs=[batch_input_in],
+                    outputs=[scan_result_html],
+                    queue=False,
+                    show_progress="hidden",
+                )
+
+                batch_status_out = gr.Textbox(label="状态", interactive=False)
+                batch_cancel_btn.click(fn=_do_cancel_batch, outputs=[batch_status_out])
+
+                batch_progress_html = gr.HTML(value="<p>尚未开始批量生成。</p>")
+                batch_timer = gr.Timer(value=2, active=True)
+                batch_timer.tick(
+                    fn=_poll_batch_tab,
+                    outputs=[batch_progress_html],
+                    concurrency_limit=None,
+                    queue=False,
+                    show_progress="hidden",
+                )
+
+                batch_start_btn.click(
+                    fn=_run_batch,
+                    inputs=[batch_input_in, batch_output_in, batch_resolution, batch_fps, batch_animation, batch_parallel],
+                    outputs=[batch_status_out],
+                    queue=False,
+                    show_progress="hidden",
+                )
+
+                with gr.Row():
+                    report_btn = gr.Button("查看报告")
+                batch_report_html = gr.HTML(value="<p>尚无报告。</p>")
+                report_btn.click(
+                    fn=_render_batch_report,
+                    inputs=[batch_output_in],
+                    outputs=[batch_report_html],
+                    queue=False,
+                    show_progress="hidden",
+                )
+
         return app
 
 
@@ -540,28 +978,30 @@ def launch(share: bool = False, server_port: int | None = None):
     port = server_port if server_port is not None else 7860
 
     def _trigger_startup(p: int):
-        """后台线程：等服务器就绪后用 127.0.0.1 触发 startup-events，启动队列 worker。"""
-        import httpx
+        """后台线程：等服务器就绪后用 urllib 触发 startup-events SSE 端点，启动队列 worker。"""
+        import urllib.request
+        time.sleep(5)
         url = f"http://127.0.0.1:{p}/startup-events"
-        for i in range(30):
+        for attempt in range(30):
             time.sleep(1)
             try:
-                r = httpx.get(url, timeout=5)
-                if r.status_code == 200:
-                    _log(f"startup-events 已触发 (127.0.0.1:{p})")
-                    return
+                req = urllib.request.urlopen(url, timeout=3)
+                req.read(64)
+                req.close()
+                _log(f"startup-events 已触发 (127.0.0.1:{p})")
+                return
             except Exception:
                 pass
         _log("WARNING: 无法触发 startup-events，队列可能不工作")
 
     for attempt in range(10):
         try:
-            _log(f"尝试在 0.0.0.0:{port} 启动...")
+            _log(f"尝试在 127.0.0.1:{port} 启动...")
             t = threading.Thread(target=_trigger_startup, args=(port,), daemon=True)
             t.start()
             app.launch(
                 share=share, server_port=port, show_error=True,
-                server_name="0.0.0.0", show_api=False,
+                server_name="127.0.0.1", show_api=False,
             )
             _log(f"AutoCut 已启动: http://127.0.0.1:{port}")
             return app
